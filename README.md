@@ -134,7 +134,7 @@ reranking models.
 git clone https://github.com/giridhar1103/RevPr_AgenticPrReview.git
 cd RevPr_AgenticPrReview
 python3 -m venv venv
-venv/bin/pip install -e ".[dev]"
+venv/bin/pip install -e ".[dev]" -c requirements.lock
 ```
 
 Create `providers.json` in the project root (it is ignored by git). Use type
@@ -171,7 +171,8 @@ curl localhost:8020/jobs/JOB_ID
 
 `GITHUB_TOKEN` raises GitHub's rate limit. `QDRANT_URL` and `QDRANT_API_KEY` move vector search to
 Qdrant; without them it uses the vectors stored in SQLite. Tracing goes to Arize Phoenix at
-`REVPR_PHOENIX`. The other settings are in [revpr/config.py](revpr/config.py). This repository holds
+`REVPR_PHOENIX`, and reviews still run if nothing is listening there. The other settings are in
+[revpr/config.py](revpr/config.py). This repository holds
 the backend; the web interface is part of [giriworks.com](https://giriworks.com).
 
 ### Tests
