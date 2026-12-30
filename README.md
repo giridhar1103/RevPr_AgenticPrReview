@@ -89,7 +89,7 @@ Repositories are treated as hostile input. Clones run with hooks, submodules, sy
 transports turned off, nothing from the repository is executed, and its text reaches the model
 marked as untrusted data.
 
-The hosted app uses Claude Sonnet 5 for both the reviewer and the verifier. Models are set per role
+The hosted app uses Claude Sonnet 5.6 for both the reviewer and the verifier. Models are set per role
 in a config file.
 
 ## Results
@@ -112,7 +112,7 @@ as a live PR.
 to find the files the real fix changed. Vector search was left out of this test because embedding
 all those repositories on a CPU takes too long, so its contribution is not measured yet.
 
-Both runs are from September 2026. [docs/evals.md](docs/evals.md) has the full tables, the setup
+Both runs are from September 2026, with the reviewer on Claude Sonnet 5. [docs/evals.md](docs/evals.md) has the full tables, the setup
 and an earlier benchmark run that turned out to be flawed.
 
 ## Limits
