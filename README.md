@@ -137,14 +137,14 @@ python3 -m venv venv
 venv/bin/pip install -e ".[dev]" -c requirements.lock
 ```
 
-Create `providers.json` in the project root (it is ignored by git). Use type
-`anthropic`, or `openai` with a `base_url` for any compatible endpoint, and name the environment
-variable that holds the key.
+Create `providers.json` in the project root (it is ignored by git). Model calls go
+through LangChain. Use type `anthropic` for the Claude API, or `openai` for the OpenAI API and, with a
+`base_url`, any compatible endpoint. Name the environment variable that holds the key.
 
 ```json
 {
   "providers": {
-    "main": {"type": "anthropic", "model": "your-model-id", "api_key_env": "ANTHROPIC_API_KEY"}
+    "main": {"type": "anthropic", "model": "claude-sonnet-5-6", "api_key_env": "ANTHROPIC_API_KEY"}
   },
   "roles": {"default": "main"}
 }
