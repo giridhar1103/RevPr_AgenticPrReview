@@ -183,7 +183,8 @@ venv/bin/ruff check revpr evals tests --select E9,F,B
 ```
 
 The tests cover parsing, the graph, diff mapping, URL checks and retrieval on a small sample
-repository. They need no model or network, and CI runs them on every push.
+repository. They need no model or API key. The first run downloads the Tree-sitter grammars. CI
+runs them on every push.
 
 ## Find your way around
 
