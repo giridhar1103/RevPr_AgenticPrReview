@@ -1,115 +1,200 @@
-# RevPr
+<p align="center">
+  <a href="https://giriworks.com/revpr"><img src="docs/images/banner.webp" alt="RevPr: code review that reads the repository first. The background is the real code graph of pallets/click, with click.Path and the code that calls and tests it highlighted." width="100%"></a>
+</p>
 
-Repository-aware code review for public GitHub pull requests and repositories.
+<p align="center">
+  <a href="https://giriworks.com/revpr"><b>Live app</b></a> &nbsp;·&nbsp;
+  <a href="https://giriworks.com/revpr/r/u-ui8Vti1y7B">Example review</a> &nbsp;·&nbsp;
+  <a href="https://giriworks.com/project/11">Project write-up</a> &nbsp;·&nbsp;
+  <a href="docs/evals.md">Evaluation</a> &nbsp;·&nbsp;
+  <a href="docs/architecture.md">Architecture</a>
+</p>
 
-Paste a PR link and RevPr indexes the repository at the PR's base commit, maps the diff to the
-functions and classes it changes, retrieves the code around them (callers, callees, tests, files
-that historically change together, related code found by search), and asks a model to review the
-change with that evidence. A second pass verifies every finding before it is shown. Paste a
-repository link and you get its architecture, its riskiest files, hidden coupling, test gaps and
-a verified review of the top hotspots, plus question answering over the code with citations.
+<p align="center">
+  <a href="https://github.com/giridhar1103/RevPr_AgenticPrReview/actions/workflows/ci.yml"><img src="https://github.com/giridhar1103/RevPr_AgenticPrReview/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <img src="https://img.shields.io/badge/python-3.12+-0f766e" alt="Python 3.12 or newer">
+</p>
 
-Live at [giriworks.com/code_review](https://giriworks.com/code_review).
+RevPr reviews public GitHub pull requests. A diff shows what changed but not who calls it, so
+RevPr indexes the repository at the PR's base commit and collects the callers, tests and
+usually-edited-together files around each changed function. A model reviews the change against
+that evidence. Each finding must point at real lines, and a second model call tries to reject it
+before you see it.
 
-## Why it is built this way
+Give it a repository link instead and you get an architecture summary, the riskiest files, and a
+box for asking questions about the code.
 
-The design follows a literature and industry review of 277 sources, summarized in
-[`docs/research/README.md`](docs/research/README.md). Each major decision has an ADR in
-[`docs/adr/`](docs/adr/). The short version:
+<a href="https://giriworks.com/revpr"><img src="docs/images/landing.webp" alt="RevPr landing page with a box for pasting a pull request link" width="100%"></a>
 
-- **Precision is the product.** Noisy reviewers get ignored. Every finding must cite evidence ids
-  and real lines; deterministic grounding checks run first, then a separate verification pass.
-  Rejected candidates stay visible in a "filtered" section instead of disappearing.
-- **Structure beats flat chunks for code.** Retrieval combines four channels (BM25 over
-  code-aware identifier tokens, dense vectors, exact symbol lookup and code-graph expansion)
-  fused with reciprocal rank fusion, then reranked.
-- **Git history is a retrieval signal.** Co-change and churn surface files that usually change
-  with the edited code, which is how "you forgot to update X" findings are found.
-- **Workflow first, agent where it pays.** A fixed pipeline builds the context; the model may
-  request up to two rounds of extra context through search, callers, callees, tests, history
-  and read tools.
-- **Repositories are hostile input.** Hardened blobless clones (no hooks, submodules, symlinks
-  or local transports), nothing from the repository is executed, and repository text is passed
-  to the model as delimited, untrusted data.
+## A bug it found
 
-## Architecture
+Reviewing [encode/httpx](https://giriworks.com/revpr/r/u-ui8Vti1y7B), RevPr flagged a one-line
+helper that strips quotes and assumes its input is never empty:
 
-```
-Browser ──► nginx ──► FastAPI (rate limits, cache, SSE) ──► SQLite job queue ──► Worker
-                                                                                   │
-   ┌──────────────┬──────────────┬───────────────┬────────────────┬──────────────┤
-   ▼              ▼              ▼               ▼                ▼              ▼
-GitHub API   git (blobless)  Tree-sitter     ONNX embedder     ruff (read   Model provider
-             + history       symbols, graph, and reranker      only)        (pluggable)
-                             AST chunks      on CPU
-                                  │               │
-                                  ▼               ▼
-                        SQLite: FTS5, graph   Qdrant Cloud (int8) + local fallback
-                                  │
-                                  └──► OpenTelemetry / OpenInference ──► Arize Phoenix
+```python
+def unquote(value: str) -> str:
+    return value[1:-1] if value[0] == value[-1] == '"' else value
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for the pipeline, data model and budgets.
+<img src="docs/images/finding-httpx.webp" alt="The finding in RevPr: unquote() raises IndexError on empty string input, with the verifier's note and the cited source lines" width="100%">
 
-## Running on a 4 vCPU, 8 GB server
+The Digest auth parser calls this helper on values sent by the server. It reproduces on httpx
+0.28.1: a 401 response with an empty `opaque=` field makes the client raise `IndexError` instead of
+httpx's own `ProtocolError`.
 
-Everything except model inference runs locally on CPU. Measured on the production host:
+The explanation is not perfect. It also blames `URL.username`, which uses a different `unquote`
+from the standard library and is not affected. The bug is real, but the text still needs a reader.
 
-| Step | Cost |
+## What a review looks like
+
+<a href="https://giriworks.com/revpr/r/H_0IXWznrICT"><img src="docs/images/pr-review.webp" alt="Review of pallets/click pull request 3860 with a summary, a risk level and one confirmed finding" width="100%"></a>
+
+This is [pallets/click #3860](https://giriworks.com/revpr/r/H_0IXWznrICT). One finding was
+confirmed and one was rejected. Rejected findings stay on the page with the verifier's reason.
+
+While a review runs, the page shows each stage, the evidence as it arrives and the time spent.
+Below is the recorded run of [click #3858](https://giriworks.com/revpr/r/QpwVM8Wfu0uH), played at
+three times its real speed. It took 44 seconds.
+
+<img src="docs/images/run-replay.webp" alt="Replay of a review: the repository is indexed, evidence is found, the model reviews and the verifier checks the result" width="100%">
+
+A repository review ranks files by how often they change and how complex they are, then lists
+files that change together without importing each other.
+
+<img src="docs/images/repo-hotspots.webp" alt="Hotspot table for encode/httpx, led by _models.py and _client.py" width="100%">
+<img src="docs/images/repo-coupling.webp" alt="Hidden coupling and test gaps found in encode/httpx" width="100%">
+
+<details>
+<summary>On a phone</summary>
+<br>
+<img src="docs/images/mobile.webp" alt="Three phone screens: the landing page, a review summary and a finding" width="100%">
+</details>
+
+## How it works
+
+<img src="docs/images/architecture.webp" alt="Architecture: browser, FastAPI and a SQLite job queue feed a worker that fetches, indexes, gathers evidence, reviews, grounds and verifies" width="100%">
+
+- **Index.** Tree-sitter parses 15 grammars into functions, classes and chunks. RevPr links calls,
+  imports, inheritance and tests into a graph, and reads the last 1,000 commits for files that
+  change together.
+- **Gather evidence.** Callers, callees, tests and co-changed files come from the graph. Four
+  searches (BM25, vectors, symbol names and graph neighbours) are merged with reciprocal rank
+  fusion and reordered by a small cross-encoder on CPU.
+- **Review.** The model sees the diff, the numbered evidence and `ruff` output. It can ask for more
+  context twice, using search, callers, callees, tests, history and file reads.
+- **Check.** Code drops findings whose lines or evidence do not exist. The verifier then confirms or
+  rejects the rest.
+
+Repositories are treated as hostile input. Clones run with hooks, submodules, symlinks and local
+transports turned off, nothing from the repository is executed, and its text reaches the model
+marked as untrusted data.
+
+The hosted app uses Claude Sonnet 5 for both the reviewer and the verifier. Models are set per role
+in a config file.
+
+## Results
+
+<img src="docs/images/results.webp" alt="21 of 24 re-introduced bugs caught, and file recall for four retrieval setups: reranking reaches 59 percent in the top 5 and 70 percent in the top 10" width="100%">
+
+**Catching bugs.** 24 real single-file fixes from SWE-bench Lite, two from each of 12 Python
+projects, were reversed to put the bug back. Each reversed change went through the same review code
+as a live PR.
+
+| Measure | Result |
 |---|---|
-| Index click (151 files, 2k symbols, 3.8k graph edges, 1k commits) | 3 s |
-| Index httpx (89 files) | 2.3 s |
-| Embed one chunk card, jina-embeddings-v2-base-code | about 0.28 s |
-| Rerank 20 candidates, jina-reranker-v1-turbo | about 0.8 s |
-| PR review end to end (5 files) | 60 to 90 s, about $0.10 to $0.15 |
+| Bug caught by a verified finding | 21 of 24 (87.5%) |
+| Bug caught before verification | 22 of 24 (91.7%) |
+| Verified findings away from the bug | 1 across 24 reviews |
+| Caught in all three repeat runs | 7 of 10 tasks |
+| Mean model cost, median time | $0.054, 50 s |
 
-Because full-chunk embedding on CPU would take hours for a mid-size repository, dense search
-embeds a compact per-chunk card and fills in progressively in priority order, starting with the
-neighbourhood of the change (ADR 0004). Lexical, symbol and graph search are available as soon as
-indexing finishes.
+**Finding the right code.** On 120 SWE-bench Lite tasks, retrieval got only the issue text and had
+to find the files the real fix changed. Vector search was left out of this test because embedding
+all those repositories on a CPU takes too long, so its contribution is not measured yet.
 
-## Evaluation
+Both runs are from September 2026. [docs/evals.md](docs/evals.md) has the full tables, the setup
+and an earlier benchmark run that turned out to be flawed.
 
-Three suites, results recorded as Arize Phoenix experiments and published on the site:
+## Limits
 
-1. **Retrieval** ([`evals/retrieval_eval.py`](evals/retrieval_eval.py)). SWE-bench Lite: the
-   query is the original issue text; gold is what the reference patch changed. Measures file
-   recall@k, MRR and function recall per retrieval configuration. No model involved.
-2. **Bug reintroduction** ([`evals/review_bench.py`](evals/review_bench.py)). Reverse a real
-   fix to get a change that re-introduces the bug, review it, and check whether a verified
-   finding lands on the bug. Reports detection before and after verification, other findings per
-   PR, cost, and pass^k across repeated runs.
-3. **Precision.** Findings outside the gold region are judged by a model from a different vendor
-   than the reviewer, calibrated against hand labels.
+- The 24 benchmark bugs are public, so the model may have seen the fixes in training.
+- Results vary between runs. Three of the ten repeated bugs were missed at least once.
+- The call graph is built from names. Dynamic dispatch and common method names can be missed or
+  linked to the wrong function.
+- Static analysis covers Python only.
+- The hosted app takes public repositories up to about 146 MB and 5,000 source files, and PRs up to
+  50 files or 3,000 changed lines. It runs one review at a time and never posts to GitHub.
 
-## Layout
+## Run it
 
-```
-revpr/
-  config.py, db.py            settings and SQLite schema
-  github.py, gitops.py        GitHub REST client, hardened git
-  langs.py, parsing.py        Tree-sitter tables, symbols, references, imports, chunking
-  graph.py, history.py        code graph with resolution confidence, churn and co-change
-  indexer.py                  snapshot indexing
-  embed.py, vectorstore.py    CPU embeddings, Qdrant + local fallback
-  retrieval.py                hybrid retrieval and RRF
-  review/                     PR review, repo review, ask, evidence, prompts, verification
-  llm/client.py               provider-agnostic model client
-  tracing.py                  OpenInference spans to Phoenix
-  jobs.py, worker.py, api.py  queue, worker, HTTP API
-evals/                        retrieval eval and review benchmark
-docs/                         research, architecture, ADRs
-tests/                        unit tests
-```
-
-## Development
+You need Python 3.12, git and access to a model. The first review downloads the embedding and
+reranking models.
 
 ```bash
-python3 -m venv venv && venv/bin/pip install -e ".[dev]"
-venv/bin/pytest
-venv/bin/uvicorn revpr.api:app --port 8020      # API
-venv/bin/python -m revpr.worker                  # worker
+git clone https://github.com/giridhar1103/RevPr_AgenticPrReview.git
+cd RevPr_AgenticPrReview
+python3 -m venv venv
+venv/bin/pip install -e ".[dev]"
 ```
 
-Configuration is read from environment variables (see `revpr/config.py`); secrets and the
-model provider file live outside the repository.
+Create `providers.json` in the project root (it is ignored by git). Use type
+`anthropic`, or `openai` with a `base_url` for any compatible endpoint, and name the environment
+variable that holds the key.
+
+```json
+{
+  "providers": {
+    "main": {"type": "anthropic", "model": "your-model-id", "api_key_env": "ANTHROPIC_API_KEY"}
+  },
+  "roles": {"default": "main"}
+}
+```
+
+Start the API and the worker in two terminals. The worker needs the API key.
+
+```bash
+venv/bin/uvicorn revpr.api:app --port 8020
+```
+
+```bash
+export ANTHROPIC_API_KEY=...
+venv/bin/python -m revpr.worker
+```
+
+Then ask for a review and read the result with the `job_id` it returns:
+
+```bash
+curl -X POST localhost:8020/review/pr -H 'Content-Type: application/json' \
+  -d '{"url": "https://github.com/pallets/click/pull/3858"}'
+curl localhost:8020/jobs/JOB_ID
+```
+
+`GITHUB_TOKEN` raises GitHub's rate limit. `QDRANT_URL` and `QDRANT_API_KEY` move vector search to
+Qdrant; without them it uses the vectors stored in SQLite. Tracing goes to Arize Phoenix at
+`REVPR_PHOENIX`. The other settings are in [revpr/config.py](revpr/config.py). This repository holds
+the backend; the web interface is part of [giriworks.com](https://giriworks.com).
+
+### Tests
+
+```bash
+venv/bin/pytest
+venv/bin/ruff check revpr evals tests --select E9,F,B
+```
+
+The tests cover parsing, the graph, diff mapping, URL checks and retrieval on a small sample
+repository. They need no model or network, and CI runs them on every push.
+
+## Find your way around
+
+| Path | Contents |
+|---|---|
+| [`revpr/indexer.py`](revpr/indexer.py), [`parsing.py`](revpr/parsing.py), [`graph.py`](revpr/graph.py), [`history.py`](revpr/history.py) | Building the index |
+| [`revpr/retrieval.py`](revpr/retrieval.py), [`embed.py`](revpr/embed.py), [`vectorstore.py`](revpr/vectorstore.py) | Search, fusion and reranking |
+| [`revpr/review/`](revpr/review) | PR review, repository review, questions, grounding and verification |
+| [`revpr/api.py`](revpr/api.py), [`jobs.py`](revpr/jobs.py), [`worker.py`](revpr/worker.py) | HTTP API, queue and worker |
+| [`evals/`](evals) | Retrieval test and bug benchmark |
+| [`docs/adr/`](docs/adr) | Twelve short design decisions with their reasons |
+| [`docs/research/`](docs/research) | Notes on 277 sources about code retrieval and review |
+
+Built with Python, Tree-sitter, SQLite FTS5, Qdrant, ONNX Runtime (FastEmbed), FastAPI,
+OpenTelemetry and Arize Phoenix.
