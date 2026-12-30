@@ -1,7 +1,9 @@
 # Evaluation results
 
+![Bugs caught per project and file recall per retrieval setup](images/results.webp)
+
 All runs are recorded as Arize Phoenix experiments (self-hosted) and summarized in
-`data/evals/latest.json`, which the site shows on the code review page. Methodology follows
+`data/evals/latest.json` (generated, not in git), which the [site](https://giriworks.com/revpr) shows in its results section. Methodology follows
 ADR 0011.
 
 ## Suite 1: retrieval (no model involved)
