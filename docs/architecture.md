@@ -20,28 +20,11 @@ the fused ranking, and which results were used.
 
 ## System
 
-```
-                    giriworks.com/code-review  (static page)
-                                 │  HTTPS + SSE
-                                 ▼
-nginx (api.giriworks.com/revpr/) ── rate limits ──►  FastAPI  :8020
-                                                          │
-                            SQLite (WAL) ◄────────────────┤  jobs, results, cache
-                                                          │
-                                                   Worker process
-      ┌───────────────┬───────────────┬──────────────┬───┴────────────┬──────────────────┐
-      ▼               ▼               ▼              ▼                ▼                  ▼
-  GitHub REST     git (blobless   Tree-sitter    Embedder +      Static analyzers    Inference
-  (PR, diff,      partial clone,  chunks,        reranker        (ruff, semgrep)     provider
-   comments)      history)        symbols,       (ONNX, CPU)     read-only           (pluggable)
-                                  graph                │
-                                    │                  ▼
-                                    ▼           Qdrant Cloud (dense, int8)
-                              SQLite: FTS5,      + local vector copy
-                              graph, git stats   (fallback and rebuild)
+![Architecture diagram](images/architecture.webp)
 
-                         OpenTelemetry (OpenInference) ──► Phoenix :6006 (localhost)
-```
+The web page talks to the API over HTTPS and receives progress as server-sent events. The API only
+validates, rate limits, serves cached results and queues jobs. A single worker process does the
+rest. Results, jobs, the index and a copy of the vectors live in one SQLite database in WAL mode.
 
 ## Pipeline
 
@@ -62,13 +45,14 @@ nginx (api.giriworks.com/revpr/) ── rate limits ──►  FastAPI  :8020
    (name-resolved, with confidence), tests (test file or function referencing a symbol),
    co-change (from git history).
 7. **History.** Per-file churn, authors and last-modified from `git log`; co-change pairs from the
-   last 1,000 commits; blame on demand.
+   last 1,000 commits.
 
 ### Retrieval
-Three channels run in parallel for any query (text or a code span):
+Four channels run for any query:
 - lexical (FTS5 BM25),
 - dense (Qdrant, filtered to the snapshot),
-- structural (graph expansion from seed symbols: callers, callees, tests, co-changed files).
+- symbols (exact matches on function and class names in the query),
+- graph (expansion from seed symbols: callers, callees, tests, co-changed files).
 
 Results are fused with Reciprocal Rank Fusion (k = 60), deduplicated by span, and reranked with a
 CPU cross-encoder. Every step emits an OpenInference span.
@@ -78,7 +62,7 @@ CPU cross-encoder. Every step emits an OpenInference span.
 2. Index the base snapshot (or reuse the cache), then map diff hunks to changed symbols.
 3. Build a context pack per changed symbol: its definition, callers, callees, tests, co-changed
    files, recent history, and similar code. Budgeted by tokens and ranked.
-4. Run static analyzers on changed files only, restricted to changed lines.
+4. Run ruff on changed Python files, keeping findings on changed lines only.
 5. **Review pass.** The model receives the diff, the context pack and analyzer output as
    delimited data. It returns a structured envelope: walkthrough, candidate findings, and up to
    three requests for more context (tool calls).
@@ -99,11 +83,11 @@ serve "ask the repo" through the retrieval stack.
 `repos`, `snapshots(repo, sha, status, stats)`, `files(snapshot, path, lang, loc, complexity,
 churn)`, `symbols(snapshot, file, name, kind, span, signature)`, `edges(snapshot, src, dst, kind,
 weight)`, `chunks(snapshot, file, span, content_hash, header, text)`, `chunks_fts` (FTS5),
-`embeddings(content_hash, model, vector f16)`, `jobs`, `results`, `events`.
+`embeddings(card_hash, model, vector f16)`, `jobs` (with their results), `events`.
 
-## Budgets (4 vCPU, 7.8 GB RAM shared with other services)
+## Budgets (4 vCPU, 8 GB RAM)
 - One indexing job at a time; two LLM calls in flight.
 - Repos up to 150 MB and 5,000 source files; PRs up to 50 files and 3,000 changed lines.
 - Embedding model and reranker loaded once in the worker (about 1 GB combined).
-- Qdrant Cloud free tier: 1 GB RAM, 4 GB disk; least recently used snapshots evicted beyond
-  600k points.
+- Qdrant Cloud free tier: 1 GB RAM, 4 GB disk. The 40 most recently used
+  snapshots are kept and older ones are evicted.

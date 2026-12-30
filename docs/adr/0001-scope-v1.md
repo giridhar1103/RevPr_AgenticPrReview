@@ -3,7 +3,7 @@
 Status: accepted, 2026-09-23
 
 ## Context
-The product must be usable by anyone without signing in, and cheap enough to host on one small VPS.
+The product must be usable by anyone without signing in, and cheap enough to host on one small server.
 
 ## Decision
 v1 supports two inputs: a public PR URL (PR review) and a public repository URL (repo review). No OAuth, no GitHub App, no private repositories, no automatic posting to GitHub, and no execution of repository code. Suggested fixes are shown as diffs but never applied or run.
