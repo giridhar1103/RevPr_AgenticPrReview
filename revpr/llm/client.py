@@ -1,14 +1,13 @@
-"""Provider-agnostic model client (ADR 0009).
+"""Provider-agnostic model client (ADR 0009), built on LangChain chat models.
 
 Providers and role assignments come from a JSON file outside the repository
-(`REVPR_PROVIDERS`). Three provider types are supported:
+(`REVPR_PROVIDERS`). Two provider types are supported:
 
-- `anthropic`: Messages API over HTTPS, key from an env var.
-- `openai`: any OpenAI-compatible chat completions endpoint.
-- `command`: a local inference runtime invoked as a subprocess; the prompt is written to stdin
-  and the reply read from stdout (plain text or a JSON envelope with a `result` field).
+- `anthropic`: the Claude API through `ChatAnthropic`.
+- `openai`: the OpenAI API, or any compatible endpoint with a `base_url`, through `ChatOpenAI`.
 
-Every call is traced as an OpenInference LLM span.
+API keys are read from the environment variable each provider names. Every call is traced as an
+OpenInference LLM span.
 """
 
 from __future__ import annotations
@@ -16,23 +15,28 @@ from __future__ import annotations
 import json
 import os
 import re
-import subprocess
-import tempfile
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Callable
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any, Callable
 
-import httpx
 
 from ..config import settings
 from ..tracing import span
+
+if TYPE_CHECKING:
+    from langchain_core.language_models import BaseChatModel
 
 _sema = threading.BoundedSemaphore(int(os.environ.get("REVPR_LLM_CONCURRENCY", "2")))
 
 
 class LLMError(Exception):
     pass
+
+
+class SchemaError(LLMError):
+    """The model could not produce output that matches the schema it was given."""
 
 
 @dataclass
@@ -69,107 +73,99 @@ def role_label(role: str) -> str:
     return cfg["providers"][pid].get("label", pid)
 
 
-# -- provider implementations ------------------------------------------------------------
+# -- chat models --------------------------------------------------------------------------
 
-def _anthropic(p: dict, system: str, prompt: str, schema: dict | None) -> LLMResult:
-    key = os.environ.get(p.get("api_key_env", "ANTHROPIC_API_KEY"), "")
+KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
+
+# Stop reasons that mean the reply is incomplete or was declined.
+UNUSABLE = {"refusal", "content_filter", "max_tokens", "length", "model_context_window_exceeded"}
+
+
+def chat_model(p: dict) -> BaseChatModel:
+    """The LangChain chat model for one provider entry. Vendor packages take seconds to load, so
+    only the one in use is imported, at its first call."""
+    return _build(json.dumps(p, sort_keys=True))
+
+
+@lru_cache(maxsize=16)
+def _build(entry: str) -> BaseChatModel:
+    p = json.loads(entry)
+    kind = p.get("type")
+    if kind not in KEY_ENV:
+        raise LLMError(f"unknown provider type {kind!r}; use anthropic or openai")
+    key_env = p.get("api_key_env", KEY_ENV[kind])
+    key = os.environ.get(key_env)
+    if not key:
+        if kind == "anthropic" or not p.get("base_url"):
+            raise LLMError(f"set {key_env} to use {p['model']}")
+        key = "unused"  # a local endpoint without authentication
+    # complete() does the retrying, so the client does not retry underneath it.
+    args: dict[str, Any] = {"model": p["model"], "api_key": key, "max_retries": 0,
+                            "timeout": p.get("timeout", 240)}
+    if p.get("base_url"):
+        args["base_url"] = p["base_url"]
+    if kind == "anthropic":
+        if p.get("effort"):
+            args["effort"] = p["effort"]
+        from langchain_anthropic import ChatAnthropic
+
+        return ChatAnthropic(max_tokens=p.get("max_tokens", 16000), **args)
+    if p.get("effort"):
+        args["reasoning_effort"] = p["effort"]
+    if p.get("max_tokens"):
+        args["max_tokens"] = p["max_tokens"]
+    from langchain_openai import ChatOpenAI
+
+    return ChatOpenAI(**args)
+
+
+def has_open_map(schema: Any) -> bool:
+    """Whether a schema holds an object with no listed keys. Structured output returns those
+    empty without an error, so such a schema is left to the prompt and validated here."""
+    if isinstance(schema, list):
+        return any(has_open_map(v) for v in schema)
+    if not isinstance(schema, dict):
+        return False
+    if schema.get("type") == "object" and not schema.get("properties"):
+        return True
+    return any(has_open_map(v) for v in schema.values())
+
+
+def _call(p: dict, system: str, prompt: str, schema: dict | None) -> LLMResult:
+    llm = chat_model(p)
+    messages = [("system", system), ("human", prompt)]
+    enforce = schema is not None and p.get("json_schema", True) and not has_open_map(schema)
     t0 = time.monotonic()
-    r = httpx.post(
-        p.get("base_url", "https://api.anthropic.com") + "/v1/messages",
-        headers={"x-api-key": key, "anthropic-version": "2023-06-01",
-                 "content-type": "application/json"},
-        json={"model": p["model"], "max_tokens": p.get("max_tokens", 8000), "system": system,
-              "messages": [{"role": "user", "content": prompt}]},
-        timeout=p.get("timeout", 240))
-    if r.status_code >= 400:
-        raise LLMError(f"provider HTTP {r.status_code}: {r.text[:300]}")
-    d = r.json()
-    text = "".join(b.get("text", "") for b in d.get("content", []) if b.get("type") == "text")
-    u = d.get("usage", {})
-    return LLMResult(text, p["model"], int((time.monotonic() - t0) * 1000),
-                     u.get("input_tokens"), u.get("output_tokens"))
+    try:
+        if enforce:
+            out = llm.with_structured_output({"title": "result", **schema}, method="json_schema",
+                                             include_raw=True).invoke(messages)
+            reply, parsed = out["raw"], out["parsed"]
+        else:
+            reply, parsed = llm.invoke(messages), None
+    except Exception as e:  # noqa: BLE001 - each vendor SDK has its own error classes
+        status = getattr(e, "status_code", None)
+        raise LLMError(f"{p['model']} HTTP {status}: {str(e)[:300]}" if status
+                       else f"{p['model']} {type(e).__name__}: {str(e)[:300]}") from e
+    ms = int((time.monotonic() - t0) * 1000)
+    meta = reply.response_metadata
+    stop = str(meta.get("stop_reason") or meta.get("finish_reason") or "")
+    if stop == "schema_enforcement_failed":
+        raise SchemaError("the output did not match the schema")
+    if stop in UNUSABLE:
+        raise LLMError(f"unusable reply: {stop}")
+    usage = reply.usage_metadata or {}
+    tin, tout = usage.get("input_tokens"), usage.get("output_tokens")
+    return LLMResult(json.dumps(parsed) if parsed is not None else reply.text, p["model"], ms,
+                     tin, tout, _cost(p, tin, tout))
 
 
-def _openai(p: dict, system: str, prompt: str, schema: dict | None) -> LLMResult:
-    key = os.environ.get(p.get("api_key_env", "OPENAI_API_KEY"), "")
-    body: dict[str, Any] = {"model": p["model"], "messages": [
-        {"role": "system", "content": system}, {"role": "user", "content": prompt}]}
-    if schema and p.get("json_schema", True):
-        body["response_format"] = {"type": "json_schema", "json_schema": {
-            "name": "result", "schema": schema, "strict": False}}
-    t0 = time.monotonic()
-    r = httpx.post(p.get("base_url", "https://api.openai.com/v1") + "/chat/completions",
-                   headers={"Authorization": f"Bearer {key}"}, json=body,
-                   timeout=p.get("timeout", 240))
-    if r.status_code >= 400:
-        raise LLMError(f"provider HTTP {r.status_code}: {r.text[:300]}")
-    d = r.json()
-    u = d.get("usage", {})
-    return LLMResult(d["choices"][0]["message"]["content"], p["model"],
-                     int((time.monotonic() - t0) * 1000),
-                     u.get("prompt_tokens"), u.get("completion_tokens"))
-
-
-def _command(p: dict, system: str, prompt: str, schema: dict | None) -> LLMResult:
-    if p.get("system_in_prompt"):
-        prompt = f"{system}\n\n{prompt}"
-    with tempfile.TemporaryDirectory() as td:
-        schema_path = os.path.join(td, "schema.json")
-        out_path = os.path.join(td, "out.txt")
-        if schema is not None:
-            with open(schema_path, "w") as fh:
-                json.dump(schema, fh)
-        subst = {"{system}": system, "{schema_file}": schema_path, "{out_file}": out_path,
-                 "{model}": p.get("model", ""),
-                 "{schema_json}": json.dumps(schema) if schema is not None else ""}
-        argv: list[str] = []
-        for a in p["argv"]:
-            if a in ("{schema_file}", "{schema_json}") and schema is None:
-                # drop the flag preceding a schema placeholder when no schema is given
-                if argv:
-                    argv.pop()
-                continue
-            for k, v in subst.items():
-                a = a.replace(k, v)
-            argv.append(a)
-        env = dict(os.environ, NO_COLOR="1")
-        t0 = time.monotonic()
-        try:
-            proc = subprocess.run(argv, input=prompt, capture_output=True, text=True,
-                                  timeout=p.get("timeout", 300), env=env,
-                                  cwd=p.get("cwd", td))
-        except subprocess.TimeoutExpired as e:
-            raise LLMError("inference timed out") from e
-        ms = int((time.monotonic() - t0) * 1000)
-        out = proc.stdout
-        if os.path.exists(out_path):
-            with open(out_path) as fh:
-                out = fh.read() or out
-    if p.get("parse") == "json_result":
-        try:
-            d = json.loads(proc.stdout)
-        except json.JSONDecodeError as e:
-            raise LLMError(f"unparseable runtime output: {(proc.stderr or proc.stdout)[:300]}") \
-                from e
-        if d.get("is_error"):
-            raise LLMError(f"{d.get('subtype')} status={d.get('api_error_status')}: "
-                           f"{str(d.get('result'))[:300]}")
-        text = d.get("result", "")
-        if isinstance(d.get("structured_output"), (dict, list)):
-            text = json.dumps(d["structured_output"])
-        u = d.get("usage") or {}
-        tin = sum(u.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
-                                          "cache_read_input_tokens")) or None
-        return LLMResult(text, p.get("model", ""), ms, tin,
-                         u.get("output_tokens"), d.get("total_cost_usd"))
-    if proc.returncode != 0 and not out.strip():
-        raise LLMError(f"runtime exited {proc.returncode}: {proc.stderr[:300]}")
-    return LLMResult(out.strip(), p.get("model", ""), ms)
-
-
-_IMPL: dict[str, Callable[[dict, str, str, dict | None], LLMResult]] = {
-    "anthropic": _anthropic, "openai": _openai, "command": _command,
-}
+def _cost(p: dict, tokens_in: int | None, tokens_out: int | None) -> float | None:
+    """Cost in dollars when the provider entry has `price_per_mtok`."""
+    price = p.get("price_per_mtok")
+    if not price or tokens_in is None:
+        return None
+    return (tokens_in * price["input"] + (tokens_out or 0) * price["output"]) / 1_000_000
 
 
 # -- public API ---------------------------------------------------------------------------
@@ -187,12 +183,11 @@ def complete(role: str, system: str, prompt: str, schema: dict | None = None,
         for attempt in range(3):
             try:
                 with _sema:
-                    res = _IMPL[p["type"]](p, system, prompt,
-                                           schema if enforce_schema else None)
+                    res = _call(p, system, prompt, schema if enforce_schema else None)
                 break
             except LLMError as e:
                 s.set(f"retry_{attempt + 1}", str(e)[:300])
-                if attempt == 2 or "structured_output" in str(e):
+                if attempt == 2 or isinstance(e, SchemaError):
                     raise
                 time.sleep(5 * (attempt + 1) ** 2)
         s.output(res.text[:8000])
@@ -230,11 +225,8 @@ def complete_json(role: str, system: str, prompt: str, schema: dict,
                      "Reply again with one JSON object that matches the schema.")
         try:
             res = complete(role, system, p, schema)
-        except LLMError as e:
-            if "structured_output" not in str(e):
-                raise
-            # The runtime could not satisfy the schema; ask again without enforcement and
-            # validate the parsed JSON ourselves.
+        except SchemaError:
+            # Ask again without enforcement and validate the parsed JSON ourselves.
             res = complete(role, system, p, schema, enforce_schema=False)
         try:
             obj = extract_json(res.text)

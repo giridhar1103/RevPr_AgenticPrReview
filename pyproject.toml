@@ -12,6 +12,7 @@ dependencies = [
     "tree-sitter", "tree-sitter-language-pack", "fastembed", "qdrant-client", "numpy",
     "arize-phoenix-otel", "openinference-semantic-conventions", "opentelemetry-sdk",
     "opentelemetry-exporter-otlp", "ruff",
+    "langchain-anthropic>=1.9,<2", "langchain-openai>=1.8,<2",
 ]
 
 [project.optional-dependencies]
