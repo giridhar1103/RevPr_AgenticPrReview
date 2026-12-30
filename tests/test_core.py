@@ -6,8 +6,9 @@ from revpr.langs import detect, is_test_path
 from revpr.parsing import parse_source
 from revpr.retrieval import rrf
 from revpr.review.diffparse import annotate_patch, in_hunks, parse_patch
-from revpr.github import GitHubError, parse_pr_url, parse_repo_url
+from revpr.github import GitHubError, _TokenAuth, parse_pr_url, parse_repo_url
 
+import httpx
 import pytest
 
 
@@ -122,3 +123,16 @@ def test_client_ip_trusts_forwarded_header_only_from_cloudflare():
     assert _ip(req("162.158.1.2", "203.0.113.9")) == "203.0.113.9"   # via Cloudflare
     assert _ip(req("198.51.100.7", "203.0.113.9")) == "198.51.100.7"  # spoof attempt
     assert _ip(req("162.158.1.2", "not-an-ip")) == "162.158.1.2"
+
+
+def test_rejected_github_token_is_dropped():
+    seen = []
+
+    def reply(request):
+        seen.append(request.headers.get("Authorization"))
+        return httpx.Response(401 if seen[-1] else 200)
+
+    client = httpx.Client(transport=httpx.MockTransport(reply), auth=_TokenAuth("expired"))
+    assert client.get("https://example.test/a").status_code == 200
+    assert client.get("https://example.test/b").status_code == 200
+    assert seen == ["Bearer expired", None, None]

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 
 import httpx
 
 from .config import settings
+
+log = logging.getLogger(__name__)
 
 API = "https://api.github.com"
 
@@ -85,6 +88,24 @@ class PRInfo:
     url: str
 
 
+class _TokenAuth(httpx.Auth):
+    """Sends the token, and carries on without it once GitHub rejects it (expired or revoked).
+    Everything read here is public, so only the rate limit gets smaller."""
+
+    def __init__(self, token: str):
+        self.token = token
+
+    def auth_flow(self, request):
+        if self.token:
+            request.headers["Authorization"] = f"Bearer {self.token}"
+        response = yield request
+        if response.status_code == 401 and "Authorization" in request.headers:
+            log.warning("GitHub rejected the token; continuing without one")
+            self.token = ""
+            del request.headers["Authorization"]
+            yield request
+
+
 class GitHub:
     def __init__(self, token: str | None = None):
         headers = {
@@ -93,9 +114,7 @@ class GitHub:
             "User-Agent": "revpr",
         }
         token = token if token is not None else settings.github_token
-        if token:
-            headers["Authorization"] = f"Bearer {token}"
-        self.client = httpx.Client(base_url=API, headers=headers, timeout=30)
+        self.client = httpx.Client(base_url=API, headers=headers, timeout=30, auth=_TokenAuth(token))
 
     def _get(self, path: str, **params) -> httpx.Response:
         r = self.client.get(path, params=params or None)
